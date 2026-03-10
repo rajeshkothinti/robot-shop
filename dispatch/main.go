@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -9,9 +10,16 @@ import (
 	"strconv"
 	"time"
 
-	ot "github.com/opentracing/opentracing-go"
-	"github.com/opentracing/opentracing-go/ext"
-	otlog "github.com/opentracing/opentracing-go/log"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/sdk/resource"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	semconv "go.opentelemetry.io/otel/semconv/v1.17.0"
+	"go.opentelemetry.io/otel/trace"
+
 	"github.com/streadway/amqp"
 )
 
@@ -25,15 +33,31 @@ var (
 	rabbitCloseError chan *amqp.Error
 	rabbitReady      chan bool
 	errorPercent     int
-
-	dataCenters = []string{
-		"asia-northeast2",
-		"asia-south1",
-		"europe-west3",
-		"us-east1",
-		"us-west1",
-	}
+	tracer           trace.Tracer
 )
+
+func initTracer() (*sdktrace.TracerProvider, error) {
+	ctx := context.Background()
+	exporter, err := otlptracegrpc.New(ctx, otlptracegrpc.WithInsecure())
+	if err != nil {
+		return nil, err
+	}
+
+	tp := sdktrace.NewTracerProvider(
+		sdktrace.WithBatcher(exporter),
+		sdktrace.WithResource(resource.NewWithAttributes(
+			semconv.SchemaURL,
+			semconv.ServiceName(Service),
+			attribute.String("service.namespace", "robot-shop"),
+		)),
+	)
+	otel.SetTracerProvider(tp)
+	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(
+		propagation.TraceContext{},
+		propagation.Baggage{},
+	))
+	return tp, nil
+}
 
 func connectToRabbitMQ(uri string) *amqp.Connection {
 	for {
@@ -63,23 +87,18 @@ func rabbitConnector(uri string) {
 
 		var err error
 
-		// create mappings here
 		rabbitChan, err = rabbitConn.Channel()
 		failOnError(err, "Failed to create channel")
 
-		// create exchange
 		err = rabbitChan.ExchangeDeclare("robot-shop", "direct", true, false, false, false, nil)
 		failOnError(err, "Failed to create exchange")
 
-		// create queue
 		queue, err := rabbitChan.QueueDeclare("orders", true, false, false, false, nil)
 		failOnError(err, "Failed to create queue")
 
-		// bind queue to exchange
 		err = rabbitChan.QueueBind(queue.Name, "orders", "robot-shop", false, nil)
 		failOnError(err, "Failed to bind queue")
 
-		// signal ready
 		rabbitReady <- true
 	}
 }
@@ -102,79 +121,87 @@ func getOrderId(order []byte) string {
 	return id
 }
 
-func createSpan(headers map[string]interface{}, order string) {
-	// headers is map[string]interface{}
-	// carrier is map[string]string
-	carrier := make(ot.TextMapCarrier)
-	// convert by copying k, v
-	for k, v := range headers {
-		carrier[k] = v.(string)
-	}
+// amqpHeaderCarrier adapts AMQP headers for OTel propagation
+type amqpHeaderCarrier map[string]interface{}
 
-	// get the order id
+func (c amqpHeaderCarrier) Get(key string) string {
+	val, ok := c[key]
+	if !ok {
+		return ""
+	}
+	str, ok := val.(string)
+	if !ok {
+		return ""
+	}
+	return str
+}
+
+func (c amqpHeaderCarrier) Set(key string, value string) {
+	c[key] = value
+}
+
+func (c amqpHeaderCarrier) Keys() []string {
+	keys := make([]string, 0, len(c))
+	for k := range c {
+		keys = append(keys, k)
+	}
+	return keys
+}
+
+func createSpan(headers map[string]interface{}, order string) {
 	log.Printf("order %s\n", order)
 
-	// opentracing
-	var span ot.Span
-	tracer := ot.GlobalTracer()
-	spanContext, err := tracer.Extract(ot.HTTPHeaders, carrier)
-	if err == nil {
-		log.Println("Creating child span")
-		// create child span
-		span = tracer.StartSpan("getOrder", ot.ChildOf(spanContext))
+	propagator := otel.GetTextMapPropagator()
+	ctx := propagator.Extract(context.Background(), amqpHeaderCarrier(headers))
 
-		fakeDataCenter := dataCenters[rand.Intn(len(dataCenters))]
-		span.SetTag("datacenter", fakeDataCenter)
-	} else {
-		log.Println(err)
-		log.Println("Failed to get context from headers")
-		log.Println("Creating root span")
-		// create root span
-		span = tracer.StartSpan("getOrder")
-	}
-
-	span.SetTag(string(ext.SpanKind), ext.SpanKindConsumerEnum)
-	span.SetTag(string(ext.MessageBusDestination), "robot-shop")
-	span.SetTag("exchange", "robot-shop")
-	span.SetTag("sort", "consume")
-	span.SetTag("address", "rabbitmq")
-	span.SetTag("key", "orders")
-	span.LogFields(otlog.String("orderid", order))
-	defer span.Finish()
+	ctx, span := tracer.Start(ctx, "getOrder",
+		trace.WithSpanKind(trace.SpanKindConsumer),
+		trace.WithAttributes(
+			attribute.String("messaging.system", "rabbitmq"),
+			attribute.String("messaging.destination", "robot-shop"),
+			attribute.String("messaging.operation", "receive"),
+			attribute.String("orderid", order),
+		),
+	)
+	defer span.End()
 
 	time.Sleep(time.Duration(42+rand.Int63n(42)) * time.Millisecond)
 	if rand.Intn(100) < errorPercent {
-		span.SetTag("error", true)
-		span.LogFields(
-			otlog.String("error.kind", "Exception"),
-			otlog.String("message", "Failed to dispatch to SOP"))
+		span.SetStatus(codes.Error, "Failed to dispatch to SOP")
+		span.SetAttributes(attribute.String("error.kind", "Exception"))
 		log.Println("Span tagged with error")
 	}
 
-	processSale(span)
+	processSale(ctx)
 }
 
-func processSale(parentSpan ot.Span) {
-	tracer := ot.GlobalTracer()
-	span := tracer.StartSpan("processSale", ot.ChildOf(parentSpan.Context()))
-	defer span.Finish()
-	span.SetTag(string(ext.SpanKind), "intermediate")
-	span.LogFields(otlog.String("info", "Order sent for processing"))
+func processSale(ctx context.Context) {
+	_, span := tracer.Start(ctx, "processSale",
+		trace.WithAttributes(
+			attribute.String("info", "Order sent for processing"),
+		),
+	)
+	defer span.End()
 	time.Sleep(time.Duration(42+rand.Int63n(42)) * time.Millisecond)
 }
 
 func main() {
 	rand.Seed(time.Now().Unix())
 
-	// Init amqpUri
-	// get host from environment
+	tp, err := initTracer()
+	if err != nil {
+		log.Fatalf("Failed to initialize tracer: %v", err)
+	}
+	defer func() { _ = tp.Shutdown(context.Background()) }()
+
+	tracer = otel.Tracer(Service)
+
 	amqpHost, ok := os.LookupEnv("AMQP_HOST")
 	if !ok {
 		amqpHost = "rabbitmq"
 	}
 	amqpUri = fmt.Sprintf("amqp://guest:guest@%s:5672/", amqpHost)
 
-	// get error threshold from environment
 	errorPercent = 0
 	epct, ok := os.LookupEnv("DISPATCH_ERROR_PERCENT")
 	if ok {
@@ -191,10 +218,7 @@ func main() {
 	}
 	log.Printf("Error Percent is %d\n", errorPercent)
 
-	// MQ error channel
 	rabbitCloseError = make(chan *amqp.Error)
-
-	// MQ ready channel
 	rabbitReady = make(chan bool)
 
 	go rabbitConnector(amqpUri)
@@ -203,11 +227,9 @@ func main() {
 
 	go func() {
 		for {
-			// wait for rabbit to be ready
 			ready := <-rabbitReady
 			log.Printf("Rabbit MQ ready %v\n", ready)
 
-			// subscribe to bound queue
 			msgs, err := rabbitChan.Consume("orders", "", true, false, false, false, nil)
 			failOnError(err, "Failed to consume")
 

@@ -21,6 +21,17 @@ spec:
       - name: ratings
         image: {{ .Values.image.repo }}/rs-ratings:{{ .Values.image.version }}
         imagePullPolicy: {{ .Values.image.pullPolicy }}
+        {{- if .Values.otel.enabled }}
+        env:
+          - name: OTEL_EXPORTER_OTLP_ENDPOINT
+            value: {{ .Values.otel.collectorEndpoint }}
+          - name: OTEL_SERVICE_NAME
+            value: ratings
+          - name: OTEL_RESOURCE_ATTRIBUTES
+            value: "service.namespace=robot-shop"
+          - name: OTEL_PHP_AUTOLOAD_ENABLED
+            value: "true"
+        {{- end }}
         ports:
         - containerPort: 80
         resources:

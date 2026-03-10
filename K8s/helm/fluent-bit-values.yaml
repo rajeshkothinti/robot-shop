@@ -1,0 +1,33 @@
+config:
+  inputs: |
+    [INPUT]
+        Name              tail
+        Tag               kube.*
+        Path              /var/log/containers/*.log
+        Parser            cri
+        DB                /var/log/flb_kube.db
+        Mem_Buf_Limit     5MB
+        Skip_Long_Lines   On
+        Refresh_Interval  10
+
+  filters: |
+    [FILTER]
+        Name          kubernetes
+        Match         kube.*
+        Merge_Log     On
+        Keep_Log      Off
+        K8S-Logging.Parser On
+        K8S-Logging.Exclude On
+
+  outputs: |
+    [OUTPUT]
+        Name            es
+        Match           kube.*
+        Host            opensearch-cluster-master.observability.svc.cluster.local
+        Port            9200
+        Logstash_Format On
+        Logstash_Prefix robot-shop
+        Replace_Dots    On
+        Suppress_Type_Name On
+        tls             Off
+        Trace_Error     On

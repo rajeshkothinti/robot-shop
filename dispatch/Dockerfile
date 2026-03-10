@@ -1,10 +1,16 @@
-FROM golang:1.17
+FROM golang:1.21 AS build
 
 WORKDIR /go/src/app
 
+COPY go.mod ./
 COPY *.go .
+RUN go mod tidy
+RUN CGO_ENABLED=0 go build -o /dispatch .
 
-RUN go mod init dispatch && go get
-RUN go install
+FROM alpine:3.19
 
-CMD dispatch
+RUN apk add --no-cache ca-certificates
+
+COPY --from=build /dispatch /dispatch
+
+CMD ["/dispatch"]

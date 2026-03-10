@@ -1,3 +1,4 @@
+const api = require('@opentelemetry/api');
 const redis = require('redis');
 const request = require('request');
 const bodyParser = require('body-parser');
@@ -23,7 +24,15 @@ var catalogueHost = process.env.CATALOGUE_HOST || 'catalogue'
 const logger = pino({
     level: 'info',
     prettyPrint: false,
-    useLevelLabels: true
+    useLevelLabels: true,
+    mixin() {
+        const span = api.trace.getActiveSpan();
+        if (span) {
+            const ctx = span.spanContext();
+            return { traceId: ctx.traceId, spanId: ctx.spanId };
+        }
+        return {};
+    }
 });
 const expLogger = expPino({
     logger: logger

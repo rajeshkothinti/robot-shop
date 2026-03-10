@@ -1,8 +1,13 @@
 # Registry and repository for Docker images
 image:
   repo: robotshop.azurecr.io
-  version: v1
+  version: v1.1
   pullPolicy: IfNotPresent
+
+# OpenTelemetry configuration
+otel:
+  enabled: true
+  collectorEndpoint: "http://otel-collector-opentelemetry-collector.observability.svc.cluster.local:4317"
 
 # Pod Security Policy
 psp:
